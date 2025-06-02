@@ -192,7 +192,7 @@ reward_model:
     len: 256
     penalty_factor: 0.5
     log: True
-  launch_reward_fn_async: False # custom reward function executed async on CPU, during log_prob
+  launch_reward_fn_async: True # custom reward function executed async on CPU, during log_prob
 
 custom_reward_function:
   path: null
@@ -224,7 +224,7 @@ algorithm:
     history_rewards_decay_strategy: "harmonic_series"  # [harmonic_series/geometric_series]
     epsilon: 1e-1  # 1e-1 for domains <= 10, 1e-1 / (|domains| / 10) for > 10 domains
     tau: 0.8  # \tau controls the magnitude of weight 
-    target_reward_base: 0.9  # i.e. \alpha * r_\{target\_base\}, control the potential optimization of reward
+    target_reward_base: 1.0  # i.e. \alpha * r_\{target\_base\}, control the potential optimization of reward
 
 trainer:
   balance_batch: True

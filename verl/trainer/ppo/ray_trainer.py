@@ -462,6 +462,7 @@ class RayPPOTrainer:
         else:
             dataset_cls = RLHFDataset
             print(f"Using default dataset class: {dataset_cls.__name__}")
+
         if self.config.algorithm.domain_sampling.enable:
             domain_sampling_config = self.config.algorithm.domain_sampling
             domains = domain_sampling_config.domains
@@ -530,16 +531,12 @@ class RayPPOTrainer:
             print("[Train DataLoader] Employing domain sampling for training dataloader.")
         else:
             # TODO: we have to make sure the batch size is divisible by the dp size
-            self.train_dataset = RLHFDataset(parquet_files=self.config.data.train_files,
-                                            tokenizer=self.tokenizer,
-                                            processor=self.processor,
-                                            prompt_key=self.config.data.prompt_key,
-                                            image_key=self.config.data.get('image_key', 'images'),
-                                            max_prompt_length=self.config.data.max_prompt_length,
-                                            filter_prompts=True,
-                                            return_raw_chat=self.config.data.get('return_raw_chat', False),
-                                            truncation=self.config.data.get('truncation', 'error'),
-                                            filter_overlong_prompts=self.config.data.filter_overlong_prompts)
+            self.train_dataset = RLHFDataset(
+                data_files=self.config.data.train_files,
+                tokenizer=self.tokenizer,
+                config=self.config.data,
+                processor=self.processor,
+            )
             assert self.train_dataset.truncation == self.config.data.get(
                 'truncation', 'error'
             ), f'dataset truncation {self.train_dataset.truncation} must be the same as config {self.config.data.get("truncation", "error")}'
@@ -1229,9 +1226,10 @@ class RayPPOTrainer:
                 return
 
         # log the initial domain weights
-        latest_domain_weights = self.sampler.domain_weights
-        train_batch_domain_weights = {f"train/domain_weights/{k}": v for k, v in latest_domain_weights.items()}
-        logger.log(data=train_batch_domain_weights, step=self.global_steps)
+        if self.config.algorithm.domain_sampling.enable:
+            latest_domain_weights = self.sampler.domain_weights
+            train_batch_domain_weights = {f"train/domain_weights/{k}": v for k, v in latest_domain_weights.items()}
+            logger.log(data=train_batch_domain_weights, step=self.global_steps)
 
         # add tqdm
         progress_bar = tqdm(total=self.total_training_steps, initial=self.global_steps, desc="Training Progress")
@@ -1403,7 +1401,7 @@ class RayPPOTrainer:
 
                     # compute global_valid tokens
                     batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
-
+                    reward_extra_infos_dict = dict()
                     with _timer("reward", timing_raw):
                         # compute reward model score
                         if self.use_rm:
@@ -1413,7 +1411,7 @@ class RayPPOTrainer:
                         if self.config.reward_model.launch_reward_fn_async:
                             future_reward = compute_reward_async.remote(batch, self.config, self.tokenizer)
                         else:
-                            reward_tensor, reward_extra_infos_dict = compute_reward(batch, self.reward_fn)
+                            reward_tensor, _ = compute_reward(batch, self.reward_fn)
 
                     with _timer('domain_weights', timing_raw):
                         # compute domain weights

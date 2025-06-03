@@ -294,6 +294,7 @@ class RayPPOTrainer:
         self.val_reward_fn = val_reward_fn
         self.logger = None
         self.eval_dir = f"outputs/{datetime.now().strftime('%Y-%m-%d-%H-%M-%S')}"
+        self.history_rewards = dict()
 
         self.hybrid_engine = config.actor_rollout_ref.hybrid_engine
         assert self.hybrid_engine, "Currently, only support hybrid engine"
@@ -1053,15 +1054,16 @@ class RayPPOTrainer:
         """
         domain_sampling_config = self.config.algorithm.domain_sampling
 
+        alpha = domain_sampling_config.alpha
         eps = domain_sampling_config.epsilon
         tau = domain_sampling_config.tau
-        reward_buffer_size = self.reward_buffer_size
         history_rewards_decay_strategy = (
             domain_sampling_config.history_rewards_decay_strategy
         )
         target_reward_base = domain_sampling_config.target_reward_base
 
         assert history_rewards_decay_strategy in [
+            "ewma",
             "harmonic_series",
             "geometric_series",
             None,
@@ -1073,9 +1075,6 @@ class RayPPOTrainer:
         # Step 0. accumulate rewards in the buffer
         if history_rewards_decay_strategy is None:
             # we do not decay the rewards in the buffer
-            target_rewards = (
-                len(self.reward_buffer) * target_reward_base
-            )
             history_rewards = [
                 item
                 for history_batch_reward in self.reward_buffer
@@ -1084,44 +1083,17 @@ class RayPPOTrainer:
         else:
             history_rewards = []
 
-            # the series serve as decay factors \alpha in the paper
-            if history_rewards_decay_strategy == "harmonic_series":
-                # decay the rewards in the buffer
-                # by 1/2 for the previous, by 1/3 for the previous 2, ...
-                target_rewards = (
-                    sum(1 / i for i in range(1, reward_buffer_size + 1))
-                    * target_reward_base
-                )
-            elif history_rewards_decay_strategy == "geometric_series":
-                # decay the rewards in the buffer
-                # by 1/2 for the previous, by 1/4 for the previous 2, ...
-                target_rewards = (
-                    sum(0.5**i for i in range(reward_buffer_size))
-                    * target_reward_base
-                )
-
             # iterate from right to left
             # (i.e., from the most recent batch to the oldest batch) to decay the rewards
-            idx = 0
-            for i in range(len(self.reward_buffer) - 1, -1, -1):
-                history_batch_rewards = self.reward_buffer[i]
-                if i == len(self.reward_buffer) - 1:
-                    decay = 1.0
-                else:
-                    decay = (
-                        1.0 / (idx + 2)
-                        if history_rewards_decay_strategy == "harmonic_series"
-                        else 0.5 ** (idx + 1)
-                    )
-                    idx += 1
-                history_batch_rewards_decay = [
-                    {
-                        "data_source": item["data_source"],
-                        "rewards": item["rewards"] * decay,
-                    }
-                    for item in history_batch_rewards
-                ]
-                history_rewards.extend(history_batch_rewards_decay)
+            history_batch_rewards = self.reward_buffer[-1]
+            history_batch_rewards_decay = [
+                {
+                    "data_source": item["data_source"],
+                    "rewards": item["rewards"],
+                }
+                for item in history_batch_rewards
+            ]
+            history_rewards.extend(history_batch_rewards_decay)
 
         # Step 1. retrieve rewards & compute the sum of rewards for each domain
         rewards_sum = dict()
@@ -1139,15 +1111,19 @@ class RayPPOTrainer:
         # Step 2. calculate the algebraic mean of $\bar{r}_i$ and $\bar{r}_{target}$
         rewards_mean = dict()
         for domain, rewards in rewards_sum.items():
-            rewards_mean[domain] = rewards / len(rewards_by_domain[domain])
-        target_reward = target_rewards / reward_buffer_size
+            history_reward = self.history_rewards[domain] if domain in self.history_rewards else 0.0
+            if history_reward == 0.0:
+                rewards_mean[domain] = rewards / len(rewards_by_domain[domain])
+            else:
+                rewards_mean[domain] = alpha * history_reward + (1 - alpha) * (rewards / len(rewards_by_domain[domain]))
+            self.history_rewards[domain] = rewards_mean[domain]
 
         # Step 3. calculate the value (i.e., underfit degree) of each domain ($v_i$):
         # $v_i = max(0, r_{target} - \bar{r}_i)$
         value_by_domain = dict()
         for domain, mean_reward in rewards_mean.items():
             # $\bar{r}_{target}$ is not always larger than $\bar{r}_i$ due to the existence of factor
-            value_by_domain[domain] = max(0, target_reward - mean_reward)
+            value_by_domain[domain] = max(0, target_reward_base - mean_reward)
 
         # Step 4. calculate the unnormalized weight of each domain ($w_i$): $w_i = exp((v_i + eps) / \tau)$
         unnorm_weights_by_domain = dict()
@@ -1584,6 +1560,8 @@ class RayPPOTrainer:
                 if self.config.algorithm.domain_sampling.enable:
                     # update domain sampler
                     self.sampler.update_weights(weights=latest_domain_weights)
+                    # empty reward buffer
+                    self.reward_buffer.clear()
 
                 if is_last_step:
                     pprint(f"Final validation metrics: {last_val_metrics}")
